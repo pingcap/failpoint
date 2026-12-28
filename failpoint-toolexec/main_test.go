@@ -72,12 +72,22 @@ func probe() {
 				t.Fatalf("staged file has unsafe mode: %v", info.Mode())
 			}
 		}
+		rewritten, err := os.ReadFile(args[2])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := "//line " + source + ":1\n"; !strings.HasPrefix(string(rewritten), want) {
+			t.Fatalf("rewritten source has no stable source location: %q", rewritten)
+		}
 		binding, err := os.ReadFile(args[3])
 		if err != nil {
 			t.Fatal(err)
 		}
 		if !strings.Contains(string(binding), `return "main/" + name`) {
 			t.Fatalf("binding file has unexpected content: %s", binding)
+		}
+		if want := "//line " + filepath.Join(filepath.Dir(source), "failpoint_toolexec_extra.go") + ":1\n"; !strings.HasPrefix(string(binding), want) {
+			t.Fatalf("binding file has no stable source location: %q", binding)
 		}
 	}
 }

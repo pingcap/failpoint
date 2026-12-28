@@ -101,13 +101,20 @@ func injectFailpoint(argsP *[]string) (string, error) {
 	}
 
 	needExtraFile := false
+	var bindingSourceDir string
 	writer := &code.Rewriter{}
 	writer.SetAllowNotChecked(true)
 	for _, idx := range fileIndices {
-		needExtraFile = injectFailpointForFile(writer, &args[idx], tmpDir) || needExtraFile
+		sourcePath := args[idx]
+		if injectFailpointForFile(writer, &args[idx], tmpDir) {
+			needExtraFile = true
+			if bindingSourceDir == "" {
+				bindingSourceDir = filepath.Dir(sourcePath)
+			}
+		}
 	}
 	if needExtraFile {
-		newFile, err := writeExtraFile(tmpDir, writer.GetCurrentFile().Name.Name, module)
+		newFile, err := writeExtraFile(tmpDir, bindingSourceDir, writer.GetCurrentFile().Name.Name, module)
 		if err != nil {
 			return tmpDir, err
 		}
@@ -173,6 +180,18 @@ func injectFailpointForFile(w *code.Rewriter, file *string, tmpDir string) bool 
 		return false
 	}
 	newFile := f.Name()
+	// The compiler must record the original path, not this random staging path.
+	// In particular, Go's -trimpath mappings do not include our temp directory.
+	sourcePath, err := filepath.Abs(*file)
+	if err == nil {
+		_, err = fmt.Fprintf(f, "//line %s:1\n", sourcePath)
+	}
+	if err != nil {
+		f.Close()
+		os.Remove(newFile)
+		logger.Println("failed to map source location", err)
+		return false
+	}
 	w.SetOutput(f)
 
 	rewriteErr := w.RewriteFile(*file)
@@ -195,7 +214,11 @@ func injectFailpointForFile(w *code.Rewriter, file *string, tmpDir string) bool 
 	return true
 }
 
-func writeExtraFile(tmpDir, packageName, module string) (string, error) {
+func writeExtraFile(tmpDir, sourceDir, packageName, module string) (string, error) {
+	sourceDir, err := filepath.Abs(sourceDir)
+	if err != nil {
+		return "", err
+	}
 	bindingContent := fmt.Sprintf(`
 package %s
 
@@ -208,6 +231,12 @@ func %s(name string) string {
 		return "", err
 	}
 	filePath := f.Name()
+	// Give the generated binding a stable source identity as well.
+	if _, err := fmt.Fprintf(f, "//line %s:1\n", filepath.Join(sourceDir, "failpoint_toolexec_extra.go")); err != nil {
+		f.Close()
+		os.Remove(filePath)
+		return "", err
+	}
 	if _, err := f.WriteString(bindingContent); err != nil {
 		f.Close()
 		os.Remove(filePath)
