@@ -41,7 +41,12 @@ func main() {
 	}
 
 	if strings.ToLower(goCmdBase) == "compile" {
-		if err := injectFailpoint(&buildArgs); err != nil {
+		tmpDir, err := injectFailpoint(&buildArgs)
+		if tmpDir != "" {
+			// The compiler reads these files after injectFailpoint returns.
+			defer os.RemoveAll(tmpDir)
+		}
+		if err != nil {
 			logger.Println("failed to inject failpoint", err)
 		}
 	}
@@ -55,10 +60,10 @@ func main() {
 	}
 }
 
-func injectFailpoint(argsP *[]string) error {
+func injectFailpoint(argsP *[]string) (string, error) {
 	callersModule, err := findCallersModule()
 	if err != nil {
-		return err
+		return "", err
 	}
 
 	// ref https://pkg.go.dev/cmd/compile#hdr-Command_Line
@@ -73,7 +78,7 @@ func injectFailpoint(argsP *[]string) error {
 		}
 	}
 	if !strings.HasPrefix(module, callersModule) && module != "main" {
-		return nil
+		return "", nil
 	}
 
 	fileIndices := make([]int, 0, len(args))
@@ -83,21 +88,39 @@ func injectFailpoint(argsP *[]string) error {
 			fileIndices = append(fileIndices, i)
 		}
 	}
+	if len(fileIndices) == 0 {
+		return "", nil
+	}
+
+	// A private directory for this compiler invocation keeps other build users
+	// from replacing staged sources before the compiler opens them. It also
+	// prevents concurrent invocations from overwriting one another's files.
+	tmpDir, err := os.MkdirTemp("", "failpoint-toolexec-")
+	if err != nil {
+		return "", err
+	}
 
 	needExtraFile := false
+	var bindingSourceDir string
 	writer := &code.Rewriter{}
 	writer.SetAllowNotChecked(true)
 	for _, idx := range fileIndices {
-		needExtraFile = injectFailpointForFile(writer, &args[idx], module) || needExtraFile
+		sourcePath := args[idx]
+		if injectFailpointForFile(writer, &args[idx], tmpDir) {
+			needExtraFile = true
+			if bindingSourceDir == "" {
+				bindingSourceDir = filepath.Dir(sourcePath)
+			}
+		}
 	}
 	if needExtraFile {
-		newFile := filepath.Join(tmpFolder, module, "failpoint_toolexec_extra.go")
-		if err := writeExtraFile(newFile, writer.GetCurrentFile().Name.Name, module); err != nil {
-			return err
+		newFile, err := writeExtraFile(tmpDir, bindingSourceDir, writer.GetCurrentFile().Name.Name, module)
+		if err != nil {
+			return tmpDir, err
 		}
 		*argsP = append(args, newFile)
 	}
-	return nil
+	return tmpDir, nil
 }
 
 // ref https://github.com/golang/go/blob/bdd27c4debfb51fe42df0c0532c1c747777b7a32/src/cmd/go/internal/modload/init.go#L1511
@@ -150,35 +173,52 @@ func inSDKOrMod(path string) bool {
 	return false
 }
 
-var tmpFolder = filepath.Join(os.TempDir(), "failpoint-toolexec")
-
-func injectFailpointForFile(w *code.Rewriter, file *string, module string) bool {
-	newFile := filepath.Join(tmpFolder, module, filepath.Base(*file))
-	newFileDir := filepath.Dir(newFile)
-	if err := os.MkdirAll(newFileDir, 0700); err != nil {
-		logger.Println("failed to create temp folder", err)
-		return false
-	}
-	f, err := os.OpenFile(newFile, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0600)
+func injectFailpointForFile(w *code.Rewriter, file *string, tmpDir string) bool {
+	f, err := os.CreateTemp(tmpDir, "rewrite-*.go")
 	if err != nil {
-		logger.Println("failed to open temp file", err)
+		logger.Println("failed to create temp file", err)
 		return false
 	}
-	defer f.Close()
+	newFile := f.Name()
+	// The compiler must record the original path, not this random staging path.
+	// In particular, Go's -trimpath mappings do not include our temp directory.
+	sourcePath, err := filepath.Abs(*file)
+	if err == nil {
+		_, err = fmt.Fprintf(f, "//line %s:1\n", sourcePath)
+	}
+	if err != nil {
+		f.Close()
+		os.Remove(newFile)
+		logger.Println("failed to map source location", err)
+		return false
+	}
 	w.SetOutput(f)
 
-	if err := w.RewriteFile(*file); err != nil {
-		logger.Println("failed to rewrite file", err)
+	rewriteErr := w.RewriteFile(*file)
+	closeErr := f.Close()
+	if rewriteErr != nil {
+		os.Remove(newFile)
+		logger.Println("failed to rewrite file", rewriteErr)
+		return false
+	}
+	if closeErr != nil {
+		os.Remove(newFile)
+		logger.Println("failed to close temp file", closeErr)
 		return false
 	}
 	if !w.GetRewritten() {
+		os.Remove(newFile)
 		return false
 	}
 	*file = newFile
 	return true
 }
 
-func writeExtraFile(filePath, packageName, module string) error {
+func writeExtraFile(tmpDir, sourceDir, packageName, module string) (string, error) {
+	sourceDir, err := filepath.Abs(sourceDir)
+	if err != nil {
+		return "", err
+	}
 	bindingContent := fmt.Sprintf(`
 package %s
 
@@ -186,5 +226,25 @@ func %s(name string) string {
 	return "%s/" + name
 }
 `, packageName, code.ExtendPkgName, module)
-	return os.WriteFile(filePath, []byte(bindingContent), 0644)
+	f, err := os.CreateTemp(tmpDir, "failpoint_toolexec_extra-*.go")
+	if err != nil {
+		return "", err
+	}
+	filePath := f.Name()
+	// Give the generated binding a stable source identity as well.
+	if _, err := fmt.Fprintf(f, "//line %s:1\n", filepath.Join(sourceDir, "failpoint_toolexec_extra.go")); err != nil {
+		f.Close()
+		os.Remove(filePath)
+		return "", err
+	}
+	if _, err := f.WriteString(bindingContent); err != nil {
+		f.Close()
+		os.Remove(filePath)
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(filePath)
+		return "", err
+	}
+	return filePath, nil
 }

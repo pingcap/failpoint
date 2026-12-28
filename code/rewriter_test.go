@@ -3668,9 +3668,7 @@ func main() {
 		c []float64
 	)
 	a, b, c = 1, "hello", []float64{1.0, 2.0}
-	if _, _err_ := failpoint.Eval(_curpkg_("test")); _err_ == nil {
-		failpoint.Call(_curpkg_("test"), a, b, c)
-	}
+	failpoint.Call(_curpkg_("test"), a, b, c)
 }
 `,
 		},
