@@ -9,9 +9,6 @@ LDFLAGS += -X "github.com/pingcap/failpoint/failpoint-ctl/version.goVersion=$(sh
 FAILPOINT_CTL_BIN := bin/failpoint-ctl
 FAILPOINT_TOOLEXEC_BIN := bin/failpoint-toolexec
 
-path_to_add := $(addsuffix /bin,$(subst :,/bin:,$(GOPATH)))
-export PATH := $(path_to_add):$(PATH):$(shell pwd)/tools/bin
-
 GO        := GO111MODULE=on go
 GOBUILD   := GO111MODULE=on CGO_ENABLED=0 $(GO) build
 GOTEST    := GO111MODULE=on GO_FAILPOINTS="failpoint-env1=return(10);failpoint-env2=return(true)" CGO_ENABLED=1 $(GO) test -p 4
@@ -46,26 +43,19 @@ checksuccess:
 
 test: gotest check-static
 
-check-static: tools/bin/gometalinter
-	@ # TODO: enable megacheck.
-	@ # TODO: gometalinter has been DEPRECATED.
-	@ # https://github.com/alecthomas/gometalinter/issues/590
+GO_SOURCES := find . \( -name .git -o -name vendor \) -prune -o -type f -name '*.go'
+RUN_LINTER := env GOWORK=off $(GO) run -mod=readonly -modfile=tools/go.mod
+
+check-static:
 	@ echo "----------- static check  ---------------"
-	tools/bin/gometalinter --disable-all --deadline 120s \
-		--enable gofmt \
-		--enable misspell \
-		--enable ineffassign \
-		./...
-	@ # TODO --enable errcheck
-	@ #	TODO --enable golint
+	@unformatted=$$($(GO_SOURCES) -exec gofmt -l {} +) || exit 1; \
+		if [ -n "$$unformatted" ]; then echo "Run gofmt -w on these files"; echo "$$unformatted"; exit 1; fi
+	$(GO_SOURCES) -exec $(RUN_LINTER) github.com/client9/misspell/cmd/misspell -error {} +
+	$(RUN_LINTER) github.com/gordonklaus/ineffassign ./...
 
 gotest:
 	@ echo "----------- go test ---------------"
 	$(GOTEST) -covermode=atomic -coverprofile=coverage.txt -coverpkg=./... -v $$(go list ./... | grep -v examples)
-
-tools/bin/gometalinter:
-	cd tools; \
-  curl -L https://git.io/vp6lP | sh
 
 test-examples:
 	@ echo "----------- go test examples ---------------"
